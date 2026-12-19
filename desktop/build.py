@@ -42,24 +42,60 @@ def sync_tauri_version(ver: str) -> None:
     print(f"tauri.conf.json 版本同步: {ver}")
 
 
-def pyinstaller_daemon() -> Path:
-    run([
+def daemon_pyinstaller_cmd() -> list:
+    """daemon 打包命令。必须 onedir：onefile 每次启动把模板/certifi 证书
+    解压到 %TEMP%\\_MEIxxxx，清理工具删掉临时文件后，运行中的 daemon
+    懒加载资源失败（TemplateNotFound / FileNotFoundError）→ 所有页面 500。"""
+    return [
         "uv", "run", "pyinstaller",
-        "--noconfirm", "--clean", "--onefile", "--console",
+        "--noconfirm", "--clean", "--onedir", "--console",
         "--name", "llm-apig-daemon",
         "--paths", ".",
         "--add-data", "app/admin/templates;app/admin/templates",
         "--add-data", "pyproject.toml;.",
         "desktop/daemon.py",
-    ])
-    exe = ROOT / "dist" / "llm-apig-daemon.exe"
-    RESOURCES.mkdir(parents=True, exist_ok=True)
-    shutil.copy(exe, RESOURCES / "llm-apig-daemon.exe")
-    # 原始 exe 也放一份，供冒烟直接跑 target/release 的壳
-    rel_res = SRC_TAURI / "target" / "release" / "resources"
-    rel_res.mkdir(parents=True, exist_ok=True)
-    shutil.copy(exe, rel_res / "llm-apig-daemon.exe")
-    return RESOURCES / "llm-apig-daemon.exe"
+    ]
+
+
+def staging_daemon(resources: Path, dist_dir: Path) -> Path:
+    """把 onedir 产物（exe + _internal/）整体暂存到 tauri resources 目录。
+
+    目标目录名固定为 llm-apig-daemon（tauri.conf.json 的 resources
+    映射依赖该路径）。先清掉旧的 onefile exe 与过期 onedir 目录，
+    避免新旧布局混杂。
+    """
+    resources.mkdir(parents=True, exist_ok=True)
+    legacy = resources / "llm-apig-daemon.exe"
+    if legacy.exists():
+        legacy.unlink()
+    target = resources / "llm-apig-daemon"
+    if target.exists():
+        shutil.rmtree(target)
+    shutil.copytree(dist_dir, target)
+    return target / "llm-apig-daemon.exe"
+
+
+def pyinstaller_daemon() -> Path:
+    run(daemon_pyinstaller_cmd())
+    legacy = ROOT / "dist" / "llm-apig-daemon.exe"
+    if legacy.exists():  # 旧 onefile 产物
+        legacy.unlink()
+    dist_dir = ROOT / "dist" / "llm-apig-daemon"
+    # 冒烟直接跑 target/release 的壳，其 resources 由 tauri-build 按
+    # tauri.conf.json 的 resources 映射自动拷贝，无需手工同步。
+    return staging_daemon(RESOURCES, dist_dir)
+
+
+def tauri_build_cmd() -> list:
+    """cargo tauri build 命令行。
+
+    必须带 --ci：未配置密码环境变量时 tauri-cli 会用空密码签名，
+    否则进入交互式密码提示 —— 无终端（本地后台/双击）会挂起。
+    注意不能靠设 env 为空字符串传达空密码：Windows 上
+    os.environ[name] = "" 等于删除该变量。另：--ci 的 clap 定义
+    env = "CI"，也可由外部 CI 环境变量触发。
+    """
+    return ["cargo", "tauri", "build", "--ci"]
 
 
 def tauri_build() -> None:
@@ -75,12 +111,7 @@ def tauri_build() -> None:
             "缺少 TAURI_SIGNING_PRIVATE_KEY —— "
             "请在 .tauri/llm-apig.key 放置私钥文件，"
             "或设置环境变量 TAURI_SIGNING_PRIVATE_KEY")
-    # 私钥密码（无密码则为空字符串）。部分环境下 os.environ 修改可能不被
-    # cargo/tauri 子进程继承，因此同时设置 TAURI_PRIVATE_KEY_PASSWORD 兜底。
-    for _name in ("TAURI_SIGNING_PRIVATE_KEY_PASSWORD",
-                  "TAURI_PRIVATE_KEY_PASSWORD"):
-        os.environ[_name] = ""
-    run(["cargo", "tauri", "build"], cwd=SRC_TAURI)
+    run(tauri_build_cmd(), cwd=SRC_TAURI)
 
 
 def generate_latest_json(ver: str) -> Path:
